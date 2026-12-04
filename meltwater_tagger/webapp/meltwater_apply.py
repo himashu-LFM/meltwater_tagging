@@ -109,6 +109,21 @@ MS_SSO_SELECTORS = {
         'a:has-text("different method"), a:has-text("another way"), '
         'a:has-text("verify another way"), a:has-text("Use a different")'
     ),
+    # (see ACCOUNT_MENU_CANDIDATES below for the account pill's selectors)
+    # The same links MINUS "Sign-in options", for DECIDING that a page is the
+    # MFA push screen. Microsoft puts a "Sign-in options" link at the foot of
+    # the ordinary EMAIL screen too, so detecting on it read the first screen of
+    # the flow as an MFA prompt (seen live 2026-12-04 at [03]); the loop then
+    # clicked it and landed on the passkey / "Sign in with GitHub" page, which
+    # is a dead end — five strikes and the sign-in failed. Clicking it is still
+    # right once we KNOW we are on an MFA screen; it just must not be what
+    # tells us so.
+    "mfa_escape_strict": (
+        '#signInAnotherWay, a#signInAnotherWay, '
+        'a:has-text("use my Microsoft Authenticator"), '
+        'a:has-text("verify another way"), a:has-text("Use a different"), '
+        'a:has-text("different method")'
+    ),
     "otp_field": 'input[name="otc"], #idTxtBx_SAOTCC_OTC, input[type="tel"], input[type="text"]',
     "otp_verify": '#idSubmit_SAOTCC_Continue, #idSIButton9, input[type="submit"]',
     "otp_error": '#idSpan_SAOTCC_Error_OTC, .alert-error, [role="alert"]',
@@ -172,6 +187,37 @@ _OTP_DETECT = 'input[name="otc"], #idTxtBx_SAOTCC_OTC'
 # sign-in arrives with the right title and an EMPTY body for a second or two,
 # and judging it in that window is what made the loop give up on a page that
 # was about to be perfectly usable.
+# How to open Meltwater's account menu (the pill at the top right), tried in
+# order. Module level so a test can drive the real list instead of a copy that
+# drifts out of step with it.
+#
+# The first four hang off one data-testid, and that is exactly what broke on
+# 2026-12-04: a fully signed-in home page did not carry PersonIcon at all, so
+# NOTHING matched and the switch gave up with "tried no matching control" —
+# while the pill sat right there reading "Simran Jain - Buddy". The rest find
+# the same control without that attribute: the pill renders "<name> - <account>"
+# in the header and is the header's popup button.
+#
+# Casting this wide is safe only because every click is VERIFIED by waiting for
+# "Logout" afterwards: a wrong guess opens no menu, gets an Escape, and the loop
+# moves on to the next candidate.
+ACCOUNT_MENU_CANDIDATES = [
+    'button:has([data-testid="PersonIcon"])',
+    '[role="button"]:has([data-testid="PersonIcon"])',
+    '[data-testid="PersonIcon"] >> xpath=ancestor::*[self::button or @role="button"][1]',
+    # last resort among the testid ones: the icon itself
+    '[data-testid="PersonIcon"]',
+    # --- and when that testid is absent entirely ------------------------
+    'header button:has-text(" - ")',
+    '[role="banner"] button:has-text(" - ")',
+    'header [role="button"]:has-text(" - ")',
+    'header button[aria-haspopup]',
+    '[role="banner"] button[aria-haspopup]',
+    ':is([data-testid*="avatar" i], [data-testid*="account" i], '
+    '[aria-label*="account" i]) >> xpath=ancestor-or-self::*'
+    '[self::button or @role="button"][1]',
+]
+
 _ANY_SSO_CONTROL = ", ".join((
     _OTP_DETECT,
     'input[type="password"]',
@@ -241,6 +287,21 @@ async def _detect_sso_state(page) -> str:
     except Exception:
         body = ""
 
+    # Second opinion on "are we in?", because the avatar alone is not reliable.
+    # Seen live on 2026-12-04: a sign-in that had fully succeeded — OTP accepted,
+    # nag dismissed, sitting on app.meltwater.com/a/home with the whole app
+    # rendered ("Simran Jain - Buddy  Home  Mira Studio  Explore  Monitor
+    # Analyze") — was read as 'unknown' five times and failed, because that one
+    # data-testid did not report visible. The navigation chrome only exists on
+    # an authenticated page, so two of those labels off the auth host is proof
+    # enough that we are through.
+    if not on_auth_host and "meltwater.com" in url:
+        nav = sum(w in body for w in
+                  ("explore", "monitor", "analyze", "mira", "newsletters",
+                   "alerts & digests", "media relations"))
+        if nav >= 2:
+            return "logged_in"
+
     # Order matters: most specific screens first.
     if await _visible(page, _OTP_DETECT):
         return "otp"
@@ -276,7 +337,7 @@ async def _detect_sso_state(page) -> str:
             return "mfa_push"
         if "verify your identity" in body or "how would you like" in body:
             return "method_chooser"
-        if await _visible(page, MS_SSO_SELECTORS["cant_use_authenticator"]):
+        if await _visible(page, MS_SSO_SELECTORS["mfa_escape_strict"]):
             return "mfa_push"
         # Only now: an email box that is genuinely what this page is asking for.
         if ("enter a valid email" in body
@@ -284,7 +345,7 @@ async def _detect_sso_state(page) -> str:
             return "ms_email"
     if "verify your identity" in body or "how would you like" in body:
         return "method_chooser"
-    if await _visible(page, MS_SSO_SELECTORS["cant_use_authenticator"]):
+    if await _visible(page, MS_SSO_SELECTORS["mfa_escape_strict"]):
         return "mfa_push"
     # Off the Microsoft host the ambiguity does not exist: Meltwater's own
     # login page has an email box and nothing else.
@@ -415,14 +476,41 @@ async def login_via_microsoft_sso(page, email, password, request_otp) -> tuple[b
 
             elif state == "mfa_push":
                 log.info("login[ms-sso]: MFA push screen — choosing another method")
-                el = await page.query_selector(MS_SSO_SELECTORS["cant_use_authenticator"])
+                # STRICT on purpose: the escape link we want is "I can't use my
+                # Microsoft Authenticator app right now" / "use a different
+                # method", which opens the method chooser where Text lives.
+                # NOT "Sign-in options" — that one goes to Microsoft's passkey /
+                # "Sign in with GitHub" page, a dead end with nothing to drive.
+                el = await page.query_selector(MS_SSO_SELECTORS["mfa_escape_strict"])
                 if el:
                     await el.click()
+                    await page.wait_for_timeout(1500)
+                else:
+                    log.info("login[ms-sso]: no 'different method' link yet — waiting")
                     await page.wait_for_timeout(1500)
 
             elif state == "method_chooser":
                 log.info("login[ms-sso]: method chooser — picking Text (SMS)")
                 clicked = False
+
+                # EXPAND FIRST. Microsoft does not always list every method up
+                # front: on the server this screen showed only "Approve a
+                # request..." and "Use a verification code", with Text and Call
+                # folded behind "Show more verification methods" — while the
+                # SAME account in a desktop browser showed all four with no such
+                # link. So "no Text option here" was true: the option was not in
+                # the DOM yet. Without this click the loop burned all five
+                # strikes staring at a half-shown list.
+                try:
+                    more = page.get_by_text(
+                        re.compile(r"show\s+more\s+verification", re.I))
+                    if await more.count() > 0:
+                        await more.first.click()
+                        log.info("login[ms-sso]: expanded the full method list")
+                        await page.wait_for_timeout(1200)
+                except Exception:
+                    pass
+
                 try:
                     opt = page.get_by_text(re.compile(r"^\s*Text\b", re.I))
                     if await opt.count() > 0:
@@ -436,8 +524,26 @@ async def login_via_microsoft_sso(page, email, password, request_otp) -> tuple[b
                     if node:
                         await node.click()
                         clicked = True
-                log.info("login[ms-sso]: %s", "SMS requested — Microsoft is texting the code"
-                         if clicked else "no Text option here; looking again")
+
+                # Last resort: an authenticator CODE. Not as good as SMS — the
+                # analyst has to read it off their phone's Authenticator app
+                # rather than a text — but it lands on the same OTP screen the
+                # flow already knows how to drive, so a tenant with no SMS
+                # method at all can still sign in instead of stalling here.
+                if not clicked:
+                    try:
+                        code_opt = page.get_by_text(
+                            re.compile(r"use\s+a\s+verification\s+code", re.I))
+                        if await code_opt.count() > 0:
+                            await code_opt.first.click()
+                            clicked = True
+                            log.info("login[ms-sso]: no Text method on this account — "
+                                     "using the Authenticator verification code instead")
+                    except Exception:
+                        pass
+
+                log.info("login[ms-sso]: %s", "verification code requested ✓"
+                         if clicked else "no usable option here; looking again")
                 await page.wait_for_timeout(1500)
 
             elif state == "otp":
@@ -2816,13 +2922,7 @@ async def switch_meltwater_account(page, account_hint: str) -> bool:
         #
         # Note the pill is labelled with the ACCOUNT name ("Kaseya - Fairhair"),
         # not the user's name, so never match it on the person's name.
-        candidates_open = [
-            'button:has([data-testid="PersonIcon"])',
-            '[role="button"]:has([data-testid="PersonIcon"])',
-            '[data-testid="PersonIcon"] >> xpath=ancestor::*[self::button or @role="button"][1]',
-            # last resort: the icon itself (what the old code always did)
-            '[data-testid="PersonIcon"]',
-        ]
+        candidates_open = ACCOUNT_MENU_CANDIDATES
         opened = False
         tried = []
         for sel in candidates_open:
